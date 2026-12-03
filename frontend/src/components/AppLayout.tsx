@@ -675,7 +675,13 @@ export function AppLayout() {
                 <HomeIcon fontSize="small" />
               </Link>
               {activeGroup && <Typography color="text.secondary">{activeGroup.label}</Typography>}
-              <Typography color="text.primary">{activeItem?.label ?? 'Details'}</Typography>
+              <Typography color="text.primary">
+                {location.pathname === '/profile'
+                  ? 'My profile'
+                  : location.pathname === '/profile/security'
+                    ? 'Account security'
+                    : (activeItem?.label ?? 'Details')}
+              </Typography>
             </Breadcrumbs>
           </Box>
         </Box>

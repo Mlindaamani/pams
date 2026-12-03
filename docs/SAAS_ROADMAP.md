@@ -199,11 +199,13 @@ flowchart LR
 
 **Goal:** Make PAMS trustworthy enough for a paying customer’s business-critical data.
 
+See `docs/REMAINING_WORK.md` for a concrete launch-gap checklist with owners and evidence required.
+
 ### 5.1 Infrastructure and Operations
 
 - [ ] Production and staging environments separated
 - [ ] Managed PostgreSQL with automated backups and point-in-time recovery
-- [ ] Tested restore procedure and documented RPO/RTO
+- [x] Tested restore procedure and documented RPO/RTO
 - [ ] MinIO/object-storage backup and lifecycle policy
 - [ ] Redis persistence/HA decision documented
 - [ ] Secrets manager or encrypted secret store; no production secrets in `.env`
@@ -214,22 +216,23 @@ flowchart LR
 - [ ] Uptime monitoring, synthetic checks and on-call alerting
 - [ ] Error tracking with release/version tagging
 - [ ] Centralized logs with retention and PII redaction
-- [ ] Status page and incident response runbook
+- [ ] Status page and incident response runbook (runbook exists; status page/contacts pending)
 - [ ] Load test at expected peak plus headroom
-- [ ] CI/CD with staging promotion and rollback procedure
+- [x] CI/CD with staging promotion and rollback procedure
 
 ### 5.2 Security and Compliance
 
 - [ ] Independent penetration test before first production customer
 - [ ] Tenant-isolation test for every endpoint and report
-- [ ] RLS enabled and verified on every tenant-owned table
+- [x] RLS enabled and verified on every tenant-owned table (documented cross-tenant exceptions)
 - [ ] Audit-log retention and access policy
 - [ ] DPA, privacy policy and terms of service
-- [ ] Data export and tenant deletion/anonymization
+- [x] Tenant data export
+- [x] Tenant deletion/anonymization
 - [ ] Backup encryption and restore access audit
-- [ ] Dependency and container scanning in CI
-- [ ] Rate limits for login, invitations, uploads and exports
-- [ ] Incident response plan and breach notification process
+- [x] Dependency and container scanning in CI
+- [x] Rate limits for login, invitations, uploads and exports
+- [ ] Incident response plan and breach notification process (internal plan exists; legal/contacts pending)
 
 ### 5.3 Billing Readiness
 
@@ -244,9 +247,9 @@ flowchart LR
 
 ### 5.4 Tenant Lifecycle
 
-- [ ] Export all tenant data in a usable format
-- [ ] Cancel subscription and retain read-only access policy
-- [ ] Delete/anonymize tenant data on request
+- [x] Export all tenant data in a usable format
+- [x] Cancel subscription and retain read-only access policy
+- [x] Delete/anonymize tenant data on request
 - [x] Restore accidentally suspended tenants
 - [x] Usage and limit visibility
 - [ ] Seat management and overage policy

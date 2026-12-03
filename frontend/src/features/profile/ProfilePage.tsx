@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Link as RouterLink } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
@@ -33,6 +34,7 @@ import {
   uploadMyAvatar,
 } from '@/features/admin/usersApi';
 import { listDepartments } from '@/features/reference/api';
+import { isAppRole, roleLabel } from '@/features/admin/userRoles';
 import { VirtualizedCombobox } from '@/components/VirtualizedCombobox';
 
 export function ProfilePage() {
@@ -177,7 +179,7 @@ export function ProfilePage() {
 
   if (me.isLoading) return <Loading />;
 
-  const roles = rolesFromAccessToken(auth.user?.access_token);
+  const roles = rolesFromAccessToken(auth.user?.access_token).filter(isAppRole);
   const departmentName = departments.data?.content.find(
     (department) => department.id === me.data?.departmentId,
   )?.name;
@@ -195,14 +197,11 @@ export function ProfilePage() {
         title="My profile"
         actions={
           <Button
-            component="a"
-            href={accountSecurityUrl()}
-            target="_blank"
-            rel="noopener noreferrer"
+            component={RouterLink}
+            to="/profile/security"
             size="small"
             variant="outlined"
             startIcon={<SecurityIcon />}
-            endIcon={<OpenInNewIcon fontSize="small" />}
           >
             Account security
           </Button>
@@ -401,7 +400,7 @@ export function ProfilePage() {
                           size="small"
                           color="primary"
                           variant="outlined"
-                          label={role}
+                          label={roleLabel(role)}
                         />
                       ))
                     )}

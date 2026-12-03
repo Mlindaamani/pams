@@ -488,7 +488,7 @@ hand-maintained API types.
 
 **Decision.** Vite + React 18 + TypeScript (strict), MUI, TanStack Query, React Hook Form + Zod,
 React Router, and OIDC Authorization Code + PKCE via `react-oidc-context`. The API client is
-generated from the committed `openapi.json` with `openapi-typescript`; `openapi-fetch` adds bearer
+generated from the runtime OpenAPI document with `openapi-typescript`; `openapi-fetch` adds bearer
 tokens and `X-Request-ID`, while mutations add `Idempotency-Key`/`If-Match` as required. Authorization
 uses CASL (`@casl/ability` + `@casl/react`): a role-to-ability map defines actions on subjects,
 `<Can>` gates controls, and `RequireAbility` guards routes. Ownership and tenant checks remain
@@ -1008,8 +1008,8 @@ use regardless of entitlement, so plan limits were enforceable but feature packa
   core reports and advanced report CSV export.
 - Frontend abilities combine permissions **and** feature entitlements, hiding navigation, route
   access and actions that the current plan does not include.
-- `sso` remains a Keycloak/commercial configuration; `audit_export` remains informational until an
-  audit export endpoint exists; `priority_support` is commercial only.
+- `sso` remains a Keycloak/commercial configuration; `audit_export` is enforced on the CSV export
+  endpoint; `priority_support` is commercial only.
 - Rename the Platform navigation item **Platform dashboard** to **Dashboard** (route unchanged).
 
 **Consequences.** Starter tenants no longer see or can call invoice, receipt, webhook or report-export
@@ -2152,3 +2152,175 @@ and ArchUnit prevents them from coming back. Remaining SQL is limited to reposit
 infrastructure: `set_config` tenant/session setup, outbox `FOR UPDATE SKIP LOCKED`, atomic sequence
 upserts, Stripe event idempotency and PostgreSQL reporting/projection queries. Those exceptions are
 covered by integration tests.
+
+---
+
+## ADR-108 — Verified backups cover PostgreSQL, Keycloak and MinIO
+
+**Context.** Production restore requires the application database, Keycloak identity data and object
+storage to be consistent. Manual ad-hoc dumps are easy to skip or mix from different points in time.
+
+**Decision.**
+- Provide `ops/backup/backup.sh` and `ops/backup/restore.sh` for the full stateful set.
+- Write timestamped archives with checksums, a manifest and immediate archive verification.
+- Pin restore to an explicit backup directory and require `--confirm`; restore replaces DB, Keycloak
+  and object storage together.
+- Document target RPO/RTO, retention, encryption expectations and restore drills in
+  `docs/PRODUCTION_READINESS.md`.
+- Keep encryption, off-host storage and managed PITR as deployment responsibilities.
+
+**Consequences.** A single command produces a restorable backup and restore drills are repeatable.
+The scripts do not replace managed database PITR, encrypted off-site storage or production access
+controls.
+
+---
+
+## ADR-109 — Tenant export is a platform-owned ZIP archive
+
+**Context.** Tenant offboarding requires a usable export of business data, configuration and files
+without exposing another tenant’s data or relying on database access.
+
+**Decision.**
+- Platform tenant detail exposes `GET /api/v1/platform/tenants/{id}/export`, guarded by
+  `platform:tenant_manage`.
+- The response is a ZIP containing organization JSON, one JSON file per tenant-owned table,
+  manifest metadata and MinIO assets referenced by the tenant.
+- Tables are discovered from `organization_id` columns; transient outbox and idempotency records are
+  excluded.
+- Exports stream through the API, are audit-logged and are subject to the export rate limit.
+- Restore/backup remains a separate full-stack procedure.
+
+**Consequences.** A tenant can be handed a portable archive without direct database access. The
+archive is a point-in-time best-effort read, encryption is the operator’s responsibility, and
+tenant deletion/anonymization remains a separate workflow.
+
+---
+
+## ADR-110 — Platform tenant actions are not tenant-idempotency scoped
+
+**Context.** Tenant idempotency records require `organization_id` and RLS. A SaaS Creator has no
+tenant context, so platform suspend/activate/create requests could not be stored in that table.
+
+**Decision.** Keep `Idempotency-Key` enforcement for tenant actions. Platform tenant administration
+is guarded by `platform:tenant_manage`, audit logging and optimistic `If-Match` where applicable,
+but does not use tenant-scoped idempotency records.
+
+**Consequences.** Platform administrators can perform tenant lifecycle operations without a tenant
+claim. Platform request replay protection remains a separate concern from tenant idempotency.
+
+---
+
+## ADR-111 — Tenant deletion is irreversible and confirmation-gated
+
+**Context.** Tenant offboarding must remove tenant business data, identities and files without
+manual SQL, while preventing accidental deletion.
+
+**Decision.**
+- A tenant must be suspended and the platform operator must type the exact tenant slug.
+- The API requires `If-Match`; the UI exposes a danger-zone dialog with the same confirmation.
+- Local data is deleted in dependency order across every table carrying `organization_id`, followed
+  by the organization row.
+- Keycloak identities and MinIO assets are cleaned up after the database commit through a
+  transactional event; failures are logged for operator follow-up.
+- Platform audit records the deletion. Tenant idempotency keys are not used for platform actions
+  because a SaaS Creator has no tenant context.
+
+**Consequences.** Offboarding is repeatable and avoids direct SQL. Deletion is irreversible, so the
+export + suspend + slug confirmation workflow is mandatory. External cleanup is best-effort; the
+organization row is already gone if Keycloak or object-storage cleanup fails.
+
+---
+
+## ADR-112 — Inactive subscriptions enforce read-only access at the edge
+
+**Context.** Cancellation, unpaid invoices and expired trials must stop new spend while still
+letting tenants inspect historical data and restore billing. Existing checks covered only user,
+department, request-submit and attachment paths.
+
+**Decision.** A servlet filter runs after tenant suspension and before idempotency. For tenant
+requests using `POST`, `PUT`, `PATCH` or `DELETE`, it calls `SubscriptionAccessService` and returns
+`422 subscription-inactive` when writes are not allowed. Reads and `/api/v1/subscription/*`,
+platform administration and the Stripe webhook are exempt.
+
+**Consequences.** The read-only window is consistent across all tenant write endpoints without
+annotating every controller. Each tenant write performs a subscription lookup; service-level checks
+remain as defence in depth.
+
+---
+
+## ADR-113 — OpenAPI is served at runtime, not committed as a file
+
+**Context.** Springdoc already publishes the current schema, and a checked-in `openapi.json` drifts
+from the running API and requires a manual refresh before client generation.
+
+**Decision.** Do not commit `openapi.json`. Expose the schema at `/v3/api-docs` and keep
+`/openapi.json` as a stable alias. `npm run api:generate` reads the alias directly from the running
+API; `make api-types` wraps that command. Swagger UI remains at `/swagger-ui.html`.
+
+**Consequences.** Generated types always match the running API. Client generation requires a running
+backend, and CI/deployments must generate or validate types against a live schema endpoint instead of
+a repository file.
+
+---
+
+## ADR-114 — Immutable image deployments with environment-gated promotion
+
+**Context.** Production releases need reproducible images, staging promotion, a manual production
+gate and a rollback path without rebuilding on the host.
+
+**Decision.**
+- Tagged releases build backend/web images, scan them with Trivy, and publish immutable SHA and
+  version tags to GHCR.
+- Deployment uses GitHub Environments (`staging`, `production`) with production required reviewers.
+  A `workflow_dispatch` workflow checks out the release ref on the host and invokes host scripts.
+- Keycloak uses a PAMS image built from `keycloak-theme/` (Keycloakify + MUI Login theme) and the
+  same release workflow publishes it as `PAMS_KEYCLOAK_IMAGE`.
+- `ops/production/deploy.sh` pulls API/web/Keycloak images, waits for readiness, records current and
+  previous tags, and auto-rolls back to the previous tag if readiness fails.
+- `ops/production/rollback.sh` restores the previous recorded tag.
+- Images are selected with `PAMS_BACKEND_IMAGE`, `PAMS_WEB_IMAGE`, `PAMS_KEYCLOAK_IMAGE` and
+  `PAMS_IMAGE_TAG`; `latest` is rejected.
+
+**Consequences.** Deployments are reproducible and reversible at the image level. The host must be
+logged in to the registry and keep `.env.production` in a secret store. Database migrations remain
+forward-only; a bad migration still requires a verified backup restore.
+
+---
+
+## ADR-115 — Keycloak login theme uses Keycloakify and MUI
+
+**Context.** Keycloak’s PatternFly login page cannot use the React MUI components or design tokens
+used by the PAMS SPA. A CSS-only theme could approximate the look but duplicated form behaviour.
+
+**Decision.**
+- Build the login theme in `keycloak-theme/` with Keycloakify v11 and the MUI starter.
+- Register it as the `pams` Login theme; remove the old CSS login theme.
+- Render a light PAMS MUI card with the shared primary blue, rounded controls and no logo.
+- Package the theme JAR into a PAMS Keycloak image (`PAMS_KEYCLOAK_IMAGE`) built by Compose and the
+  release workflow; account/email themes remain in `ops/keycloak/themes/pams/`.
+- Rebuild/recreate Keycloak after theme changes.
+
+**Consequences.** The Keycloak form is now real MUI and visually aligned with the SPA. Theme changes
+require a Keycloak image rebuild rather than a CSS-only reload. The account console remains on the
+existing Keycloak account theme.
+
+---
+
+## ADR-116 — Shared PAMS theme and MUI account-security flows
+
+**Context.** The SPA and Keycloak login theme both use MUI, but maintained separate palette and
+component overrides. Password/MFA links also sent users to the PatternFly Keycloak account console.
+
+**Decision.**
+- Keep one shared theme-options module in `shared/pamsTheme.ts`, consumed by the SPA and Keycloakify
+  login theme. Branding and RTL direction remain parameters.
+- Serve account security within the SPA: password and authenticator setup use Keycloak
+  application-initiated actions through the MUI login pages; profile editing stays in the app.
+- Keep the Keycloak multi-page account console for sessions and connected applications, styled with
+  the PAMS account CSS until a full MUI account theme is justified.
+- Build the web and Keycloak images from the repository root so the shared theme is available in both
+  build contexts.
+
+**Consequences.** Login and common account-security tasks use the same MUI theme. Changing shared
+tokens updates both surfaces. Advanced account-console screens remain visually aligned but not
+component-level MUI.

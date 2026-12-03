@@ -28,6 +28,28 @@ MinIO is pinned to `2025.4.22-debian-12-r2`, the last community release with the
 console. Do not switch back to `latest`: releases from 2025.5.24 onward removed the console and
 leave port 9001 closed. The `minio-data` volume is preserved across image changes.
 
+## Keycloak login theme
+
+The login theme lives in `keycloak-theme/` and is built with Keycloakify v11 + MUI. It is packaged
+into the PAMS Keycloak image and registers as the `pams` Login theme, so Keycloak itself renders MUI
+components without a logo.
+
+```bash
+make keycloak-theme
+docker compose up -d keycloak
+```
+
+The Docker build compiles the theme inside the image. Host builds are optional
+(`make keycloak-theme-jar`) and require Node 22, Maven and a JDK.
+
+The SPA `Account security` page provides MUI password and authenticator actions through Keycloak
+application-initiated actions; sessions and connected applications remain available in the Keycloak
+account console, which uses the PAMS account theme CSS.
+
+Production deploys use the `PAMS_KEYCLOAK_IMAGE` image published by the release workflow. Rebuild and
+recreate Keycloak after changing login/theme files; account and email themes still come from
+`ops/keycloak/themes/pams/`.
+
 ## Keycloak persistence and clients
 
 Keycloak stores realms, users, roles, sessions and client configuration in PostgreSQL database
@@ -81,8 +103,13 @@ ops/keycloak/verify-admin-client.sh
 
 ## Rate limiting
 
-Write endpoints under `/api/v1` are limited per user/IP (`pams.rate-limit.*`, default 120 requests
-per 60s). Exceeding the bucket returns `429` with `Retry-After`. Disable only in tests.
+Write endpoints under `/api/v1`, CSV exports and audit exports are limited per user/IP
+(`pams.rate-limit.*`, default 120 requests per 60s). Exceeding the bucket returns `429` with
+`Retry-After`. Disable only in tests.
+
+Keycloak brute-force protection is enabled for the `pams` realm: 10 failures per account within the
+12-hour window, incremental 60s waits up to 15 minutes. Keep this enabled in production and mirror it
+at the edge/WAF where possible.
 
 ## Tracing and logs
 
@@ -104,36 +131,71 @@ per 60s). Exceeding the bucket returns `429` with `Retry-After`. Disable only in
 ### Local token for API tools
 
 The SPA uses `pams-frontend`; password grants are disabled there. Use the local-only `pams-cli`
-client for curl and k6:
+client for curl and k6. Tenant admins: CRDB `admin@crdb.com`, ZeusTech `admin@zeustech.com`
+(development-only password `rach,369`). Role demo users use password = username (`officer`,
+`requester`, `approver`, `finance`, `auditor`).
 
 ```bash
 curl -s -X POST http://localhost:8081/realms/pams/protocol/openid-connect/token \
   -d grant_type=password -d client_id=pams-cli \
-  -d client_secret=change-me-pams-cli-secret -d username=admin -d password=admin
+  -d client_secret=change-me-pams-cli-secret -d username=admin@crdb.com -d password='rach,369'
 ```
 
-## Database backup/restore
+## Database and object-storage backup/restore
+
+Use the verified backup script; it captures PostgreSQL (`pams`), Keycloak (`keycloak`) and MinIO
+objects together, writes checksums and a manifest, and prunes old backups:
 
 ```bash
-docker exec pams-postgres pg_dump -U pams -Fc pams > pams.dump
-docker exec pams-postgres pg_dump -U pams -Fc keycloak > keycloak.dump
-docker exec -i pams-postgres pg_restore -U pams -d pams --clean --if-exists < pams.dump
-docker exec -i pams-postgres pg_restore -U pams -d keycloak --clean --if-exists < keycloak.dump
+BACKUP_ROOT=/var/backups/pams BACKUP_RETENTION_DAYS=30 ops/backup/backup.sh
+# Production compose:
+COMPOSE_FILE=docker-compose.prod.yml BACKUP_ROOT=/var/backups/pams ops/backup/backup.sh
 ```
 
-Back up `pams` and `keycloak` together: the application profiles reference Keycloak subject IDs.
-Flyway migrations run on startup; never edit an applied migration.
-
-## Production
+Verify a backup without restoring:
 
 ```bash
-docker compose -f docker-compose.prod.yml build
-docker compose -f docker-compose.prod.yml up -d
+BACKUP_DIR=/var/backups/pams/20261126T120000Z ops/backup/verify.sh
 ```
 
+Restores are destructive and require explicit confirmation:
+
+```bash
+BACKUP_DIR=/var/backups/pams/20261126T120000Z ops/backup/restore.sh --confirm
+# Production compose:
+COMPOSE_FILE=docker-compose.prod.yml BACKUP_DIR=/var/backups/pams/20261126T120000Z \
+  ops/backup/restore.sh --confirm
+```
+
+See `docs/PRODUCTION_READINESS.md` for target RPO/RTO, restore drills, secrets/TLS and monitoring
+requirements. Back up `pams` and `keycloak` together: the application profiles reference Keycloak
+subject IDs. Flyway migrations run on startup; never edit an applied migration.
+
+## Production release, deploy and rollback
+
+Tagged releases (`v*`) build, scan and publish immutable images to GHCR. Deploy through the
+environment-gated GitHub workflow, or run the host scripts directly:
+
+```bash
+PAMS_BACKEND_IMAGE=ghcr.io/org/pams-backend \
+PAMS_WEB_IMAGE=ghcr.io/org/pams-web \
+PAMS_KEYCLOAK_IMAGE=ghcr.io/org/pams-keycloak \
+PAMS_IMAGE_TAG=<git-sha> \
+  ./ops/production/deploy.sh --env-file .env.production --environment production --tag <git-sha>
+
+./ops/production/rollback.sh --env-file .env.production --environment production
+```
+
+The deploy script pulls only the API/web images, waits for readiness, records current/previous tags
+under `.deploy/` and rolls back automatically if readiness fails. The host must be logged in to the
+registry and must keep `.env.production` in its secret store. Migrations are forward-only; use a
+verified database backup restore if a bad migration was applied.
+
+Local/air-gapped build remains available with
+`docker compose -f docker-compose.prod.yml build && docker compose -f docker-compose.prod.yml up -d`.
 Required environment: `POSTGRES_PASSWORD`, `KEYCLOAK_ADMIN_PASSWORD`, `KEYCLOAK_ISSUER_URI`,
 `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MAIL_*`, `PAMS_PUBLIC_API_URL`, `PAMS_PUBLIC_OIDC_AUTHORITY`,
-`PAMS_APP_URL`, `OTLP_TRACING_ENDPOINT`.
+`PAMS_APP_URL`, `PAMS_BACKEND_IMAGE`, `PAMS_WEB_IMAGE`, `PAMS_KEYCLOAK_IMAGE`, `PAMS_IMAGE_TAG`.
 
 The API image runs as a non-root user with a layered jar, graceful shutdown and a readiness
 healthcheck. Tag images with the git SHA/semantic version; never deploy `latest`.
@@ -141,17 +203,24 @@ healthcheck. Tag images with the git SHA/semantic version; never deploy `latest`
 ## Performance
 
 ```bash
-k6 run ops/k6/pams-smoke.js   # VUS=20 DURATION=60s to stress
+make k6                         # 10 VUs / 30s smoke
+PEAK_VUS=50 make load-test      # ramp to 50, then 1.5x headroom
+# Override USERNAME/PASSWORD to use ZeusTech or another tenant admin.
 ```
 
-The script logs in with a Keycloak password grant, then hits request, vendor and spend-report
-endpoints with `p95 < 300ms` and error-rate `< 1%` thresholds. Record results here per release.
+`ops/k6/pams-load.js` logs in with a Keycloak password grant and exercises request, vendor, budget
+and spend-report reads. It ramps to `PEAK_VUS`, holds, then ramps to `HEADROOM_VUS` (default 1.5x).
+Thresholds are `p95 < 500ms`, `p99 < 1s` and error rate `< 1%`. Run against production-like staging,
+not against live customer traffic. Record results per release:
 
-| Date | Version | VUs | Duration | p95 | Error rate | Notes |
-|---|---|---|---|---|---|---|
-| — | — | — | — | — | — | Pending first production-like run |
+| Date | Version | Peak / headroom VUs | p95 | Error rate | Notes |
+|---|---|---|---|---|---|
+| 2026-11-26 | branch @ `13694c9` | 2 / 3 | 19.1 ms | 0% | Local dev smoke only, not capacity evidence |
+| — | — | — | — | — | Pending production-like run |
 
 ## Incident checklist
+
+See `docs/INCIDENT_RESPONSE.md` for severities, alerts, status-page communications and postmortems.
 
 1. Check `/admin/system` and readiness.
 2. Inspect API logs by `traceId`/`requestId`.
@@ -179,6 +248,16 @@ endpoints with `p95 < 300ms` and error-rate `< 1%` thresholds. Record results he
   Activate it to restore access.
 - Platform analytics is aggregate-only, multi-currency (no FX conversion) and cached briefly.
 - Platform actions are recorded in `platform_audit_event`; tenant audit remains separate.
+- **Export data** on a tenant detail page downloads a ZIP with tenant JSON, per-table JSON and
+  MinIO assets. The API is `GET /api/v1/platform/tenants/{id}/export` and requires tenant management
+  permission. Transient outbox/idempotency records are intentionally excluded.
+- **Delete tenant** is irreversible. Suspend and export first. The UI requires typing the slug;
+  the API is `DELETE /api/v1/platform/tenants/{id}?confirmSlug=...` with `If-Match`. Tenant data is
+  removed in dependency order; Keycloak users and MinIO assets are cleaned up after commit on a
+  best-effort basis, with failures logged for operator follow-up.
+- **Inactive subscription:** tenants retain read-only access. Mutating requests return
+  `422 subscription-inactive`; subscription checkout/portal actions remain available for recovery.
+  Platform administration and Stripe webhooks are unaffected.
 
 ## SaaS subscriptions and onboarding
 

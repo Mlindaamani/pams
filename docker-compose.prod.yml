@@ -38,7 +38,10 @@ services:
           memory: 256m
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8.2
+    build:
+      context: .
+      dockerfile: keycloak-theme/Dockerfile
+    image: ${PAMS_KEYCLOAK_IMAGE:-pams-keycloak}:${PAMS_IMAGE_TAG:-latest}
     command: ["start", "--import-realm", "--hostname-strict=false", "--http-enabled=true"]
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
@@ -51,6 +54,7 @@ services:
       KC_DB_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - ${KEYCLOAK_REALM_IMPORT:-./ops/keycloak/realm-export.json}:/opt/keycloak/data/import/realm-export.json:ro
+      - ./ops/keycloak/themes:/opt/keycloak/themes:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -87,7 +91,7 @@ services:
   api:
     build:
       context: ./backend
-    image: pams-backend:${PAMS_IMAGE_TAG:-latest}
+    image: ${PAMS_BACKEND_IMAGE:-pams-backend}:${PAMS_IMAGE_TAG:-latest}
     environment:
       SPRING_PROFILES_ACTIVE: prod
       PAMS_DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-pams}
@@ -145,8 +149,9 @@ services:
 
   web:
     build:
-      context: ./frontend
-    image: pams-web:${PAMS_IMAGE_TAG:-latest}
+      context: .
+      dockerfile: frontend/Dockerfile
+    image: ${PAMS_WEB_IMAGE:-pams-web}:${PAMS_IMAGE_TAG:-latest}
     environment:
       PAMS_API_BASE_URL: ${PAMS_PUBLIC_API_URL}
       PAMS_OIDC_AUTHORITY: ${PAMS_PUBLIC_OIDC_AUTHORITY}
